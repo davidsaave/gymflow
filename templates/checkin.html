@@ -3,14 +3,38 @@
 {% block content %}
 <h1>Control de acceso</h1>
 <section class="grid2">
-<form method="post" class="card">
+<div class="card">
   <h3>Registrar ingreso</h3>
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-  <label>Socio<select name="member_id" required>
-    {% for m in options %}<option value="{{ m.id }}">{{ m.name }}{% if m.end_date < today %} (vencido){% endif %}</option>{% endfor %}</select></label>
-  <button class="btn" type="submit">Registrar ingreso</button>
-</form>
-<div class="card"><h3>Ingresos de hoy ({{ visits|length }})</h3>
-{% if visits %}<ul>{% for v in visits %}<li>{{ v.ts }} · {{ v.name }}</li>{% endfor %}</ul>{% else %}<p class="muted">Aún no hay ingresos.</p>{% endif %}</div>
+  <form method="get" action="{{ url_for('checkin') }}">
+    <label>Buscar socio<input type="search" name="q" value="{{ q }}" maxlength="60" placeholder="Nombre o correo"></label>
+    <button class="btn" type="submit">Buscar</button>
+  </form>
+  {% if options %}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Socio<select name="member_id" required>
+      {% for m in options %}<option value="{{ m.id }}">{{ m.name }}{% if m.end_date < today %} (vencido){% endif %}</option>{% endfor %}
+    </select></label>
+    <button class="btn" type="submit">Registrar ingreso</button>
+  </form>
+  {% else %}
+  <p class="muted">No se encontraron socios.</p>
+  {% endif %}
+  {% if page > 1 or more_options %}
+  <nav aria-label="Páginas de socios">
+    {% if page > 1 %}<a href="{{ url_for('checkin', q=q, page=page-1, visits=visit_page) }}">Socios anteriores</a>{% endif %}
+    {% if more_options %}<a href="{{ url_for('checkin', q=q, page=page+1, visits=visit_page) }}">Más socios</a>{% endif %}
+  </nav>
+  {% endif %}
+</div>
+<div class="card"><h3>Ingresos de hoy ({{ total_visits }})</h3>
+  {% if visits %}<ul>{% for v in visits %}<li>{{ v.ts }} · {{ v.name }}</li>{% endfor %}</ul>{% else %}<p class="muted">Aún no hay ingresos.</p>{% endif %}
+  {% if visit_page > 1 or more_visits %}
+  <nav aria-label="Páginas de ingresos">
+    {% if visit_page > 1 %}<a href="{{ url_for('checkin', q=q, page=page, visits=visit_page-1) }}">Ingresos anteriores</a>{% endif %}
+    {% if more_visits %}<a href="{{ url_for('checkin', q=q, page=page, visits=visit_page+1) }}">Más ingresos</a>{% endif %}
+  </nav>
+  {% endif %}
+</div>
 </section>
 {% endblock %}

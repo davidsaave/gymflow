@@ -2,7 +2,7 @@
 
 SaaS multi-tenant para la gestión de gimnasios (prototipo académico de Ingeniería de Software).
 Cada gimnasio se registra, tiene sus propios usuarios y administra socios, planes, control de
-acceso (check-in) y reserva de clases. Los datos de un gimnasio nunca son visibles para otro.
+acceso (check-in) y reserva de clases. Los datos privados se consultan dentro del gimnasio autenticado.
 La portada publica permite explorar gimnasios, planes y clases; las personas pueden crear una
 cuenta e inscribirse a un plan, mientras los dueños administran su gimnasio desde un panel privado.
 
@@ -21,19 +21,37 @@ cuenta e inscribirse a un plan, mientras los dueños administran su gimnasio des
 
 ## Ejecutar localmente
 
-```bash
-python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-python seed.py          # opcional: crea un gimnasio de demostración
-python app.py           # http://localhost:5000
+**Windows PowerShell**
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:DATABASE_PATH = Join-Path $env:TEMP ("gymflow-demo-" + [guid]::NewGuid() + ".db")
+.\.venv\Scripts\python.exe seed.py
+.\.venv\Scripts\python.exe app.py
 ```
 
-Demo (solo local): `demo@gymflow.cl` / `Demo12345678`
+**macOS o Linux**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+export DATABASE_PATH="$(mktemp -d)/gymflow-demo.db"
+.venv/bin/python seed.py
+.venv/bin/python app.py
+```
+
+Abre http://127.0.0.1:5000. El script de demo imprime cuatro cuentas ficticias
+con contraseñas generadas para la base indicada. Usa la misma terminal para
+arrancar Flask con esa base. La guía de demostración y la pauta UAT están en el
+paquete de entrega E4.
 
 ## Pruebas
 
 ```bash
 python -m unittest discover -s tests -v
+# Windows, si no se activó la venv:
+# .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 Las pruebas cubren funcionalidad (altas, inscripción de miembros, check-in, renovaciones, cupos) y seguridad
@@ -41,20 +59,11 @@ Las pruebas cubren funcionalidad (altas, inscripción de miembros, check-in, ren
 cabeceras y auditoría).
 
 
-## Seguridad: mapa OWASP Top 10 (2021)
+## Seguridad: controles y evaluación
 
-| Riesgo | Medida en el prototipo |
-|---|---|
-| A01 Control de acceso roto | Todas las consultas filtran por `gym_id`; roles `admin`/`staff`; respuesta 404 ante recursos de otro gimnasio. |
-| A02 Fallas criptográficas | Contraseñas con hash scrypt; `SECRET_KEY` desde variable de entorno; cookies `HttpOnly`, `SameSite` y `Secure`; HTTPS/HSTS en producción. |
-| A03 Inyección | Consultas parametrizadas; validación y normalización de entradas; Jinja2 escapa la salida (anti XSS). |
-| A04 Diseño inseguro | Aislamiento multi-tenant por diseño, cupos atómicos, consentimiento explícito de datos. |
-| A05 Configuración incorrecta | CSP, `X-Frame-Options`, `nosniff`, `Referrer-Policy`; errores genéricos sin trazas. |
-| A06 Componentes vulnerables | Dependencias mínimas y versiones fijadas en `requirements.txt`. |
-| A07 Fallas de autenticación | Política de contraseñas, bloqueo tras 5 intentos, mensajes genéricos, sesión de 30 min y rotación al ingresar. |
-| A08 Integridad de software y datos | Token CSRF en todos los formularios POST; sin deserialización insegura. |
-| A09 Registro y monitoreo | Tabla `audit_log` con usuario, acción, IP real del cliente (`TRUST_PROXY`) y fecha; visible para el administrador. |
-| A10 SSRF | La aplicación no realiza solicitudes a URLs entregadas por el usuario. |
+La matriz OWASP Top 10:2025 del paquete E4 enlaza pruebas funcionales,
+análisis de dependencias y riesgos residuales. Al actualizar desde la primera etapa,
+las sesiones existentes requieren volver a iniciar sesión.
 
 ## Normativa y ética
 
@@ -70,22 +79,44 @@ app.py            aplicación Flask (rutas, seguridad, base de datos)
 templates/        vistas HTML (Jinja2)
 static/style.css  estilos
 static/chatbot.js interacción y actualización periódica del chatbot
-chatbot_updates/faqs.json preguntas y respuestas públicas editables
+chatbot_updates/faqs.json catálogo histórico para importación explícita
 tests/            pruebas automáticas
 seed.py           datos de demostración
 Procfile, render.yaml, requirements.txt   despliegue
 ```
 
-Los administradores pueden editar, agregar y eliminar preguntas desde **Chatbot**.
-El catálogo está en `chatbot_updates/faqs.json`; el endpoint público solo entrega
-sus identificadores, preguntas y respuestas, nunca datos de socios o usuarios.
-El chat consulta cambios cada 3 segundos mientras está abierto. El catálogo es
-global y compartido por todos los gimnasios: no agregues información privada.
-Al crear o eliminar un plan, la respuesta pública de planes se actualiza con los
-planes del gimnasio donde se hizo el cambio y queda visible para todos.
-En un hosting con almacenamiento efímero, los cambios del archivo se pierden al
-reiniciar o desplegar; configura `CHATBOT_FAQ_FILE` para apuntarlo a almacenamiento
-persistente.
+## Chatbot y migración
 
-Los valores iniciales de horario, inscripción, entrenamiento personal y dirección
-son ejemplos; reemplázalos antes de publicar el sitio.
+Cada administrador edita el catálogo público de su gimnasio. El sitio general brinda ayuda
+común y cada perfil público muestra el catálogo de ese gimnasio. En las vistas privadas el
+servidor toma el gimnasio de la cuenta autenticada. El widget consulta cambios cada tres
+segundos y calcula la versión con la respuesta vigente, incluidos sus planes.
+
+Para recuperar un JSON antiguo, respalda la base y el archivo, verifica la procedencia de
+cada pregunta y prepara un archivo revisado por gimnasio. Un JSON global puede contener
+datos de procedencia mixta. Conserva la copia original fuera del sitio público y asigna
+cada pregunta únicamente cuando puedas confirmar su gimnasio. La importación valida la
+estructura, exige un gimnasio existente y protege catálogos ya guardados.
+
+```bash
+python -m flask --app app:create_app import-chatbot-faqs catalogo-revisado.json --gym-id 1
+```
+
+## Persistencia y despliegue
+
+`DATABASE_PATH` apunta al archivo SQLite que guarda los datos, incluido el chatbot.
+Usa un directorio local escribible y conserva respaldos. Gunicorn se ejecuta en Linux
+con dos procesos. En Windows usa el servidor Flask para validación local. Mantén
+`SECRET_KEY` estable entre procesos y reinicios del despliegue. `FORCE_HTTPS=1` activa
+cookies seguras y HSTS. Habilita `TRUST_PROXY=1` solo detrás del proxy configurado.
+
+[Render Free](https://render.com/docs/free) usa un sistema de archivos efímero y
+su Postgres gratuito vence a los 30 días. El blueprint es para demostración temporal.
+La alternativa gratuita verificada es la ejecución local con SQLite persistente.
+Un disco de Render requiere un plan de pago. Una base gestionada externa exige una
+migración del motor y validación de sus términos, disponibilidad y respaldos.
+
+## Evidencias de validación
+
+El paquete de entrega E4 contiene la auditoría, la matriz y el plan de pruebas,
+además de los resultados de concurrencia, seguridad, carga y persistencia local.

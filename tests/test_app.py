@@ -4,10 +4,10 @@ Ejecutar:  python -m unittest discover -s tests -v
 """
 import os
 import re
-import shutil
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 from werkzeug.security import generate_password_hash
@@ -22,23 +22,10 @@ class Base(unittest.TestCase):
     def setUp(self):
         fd, self.path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
-        self.faq_path = self.path + ".faqs.json"
-        source_faq_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "chatbot_updates", "faqs.json")
-        shutil.copyfile(source_faq_path, self.faq_path)
-        self.app = create_app({
-            "TESTING": True,
-            "DATABASE": self.path,
-            "CHATBOT_FAQ_FILE": self.faq_path,
-        })
+        self.app = create_app({"TESTING": True, "DATABASE": self.path})
 
     def tearDown(self):
-        try:
-            os.remove(self.path)
-        finally:
-            if os.path.exists(self.faq_path):
-                os.remove(self.faq_path)
+        os.remove(self.path)
 
     # ayudantes
     def token(self, client, url="/login"):
@@ -72,7 +59,7 @@ class Funcionalidad(Base):
         self.assertEqual(set(payload["faqs"][0]), {"id", "question", "answer"})
         self.assertEqual(response.headers["Cache-Control"], "no-store")
 
-    def test_cambios_de_planes_actualizan_archivo_y_api_del_chatbot(self):
+    def test_cambios_de_planes_actualizan_api_del_chatbot(self):
         client = self.register()
         response = self.post(client, "/plans", {
             "name": "Semestral",
@@ -109,6 +96,62 @@ class Funcionalidad(Base):
         self.assertEqual(response.status_code, 302)
         payload = client.get("/api/chatbot/faqs").get_json()
         self.assertNotIn("¿Hay estacionamiento?", [faq["question"] for faq in payload["faqs"]])
+
+    def test_catalogos_separados_y_contexto_publico(self):
+        first = self.register()
+        second = self.register("Gym Dos", "admin@dos.example")
+        guest = self.app.test_client()
+        self.assertIn('/gyms/1/api/chatbot/faqs', guest.get('/gyms/1').text)
+        self.assertEqual(guest.get('/gyms/999/api/chatbot/faqs').status_code, 404)
+        self.post(first, "/chatbot/faqs/add", {"question": "Solo Uno", "answer": "Catálogo Uno"},
+                  page="/chatbot/faqs")
+        first_catalog = guest.get("/gyms/1/api/chatbot/faqs").get_json()
+        faq = next(item for item in first_catalog["faqs"] if item["question"] == "Solo Uno")
+        self.assertEqual(self.post(second, f"/chatbot/faqs/{faq['id']}/update",
+                                   {"question": "Dos", "answer": "Dos", "gym_id": "1"},
+                                   page="/chatbot/faqs").status_code, 404)
+        self.assertEqual(self.post(second, f"/chatbot/faqs/{faq['id']}/delete",
+                                   page="/chatbot/faqs").status_code, 404)
+        self.post(second, "/chatbot/faqs/enrollment/update",
+                  {"question": "Inscripción Dos", "answer": "Valor de Dos", "gym_id": "1"},
+                  page="/chatbot/faqs")
+        self.assertEqual(guest.get("/gyms/1/api/chatbot/faqs").get_json(), first_catalog)
+        self.assertIn("Valor de Dos", guest.get("/gyms/2/api/chatbot/faqs").text)
+        self.assertNotIn("Solo Uno", guest.get("/api/chatbot/faqs").text)
+        self.assertNotIn("Solo Uno", second.get("/api/chatbot/faqs").text)
+        reopened = create_app({"TESTING": True, "DATABASE": self.path})
+        self.assertEqual(reopened.test_client().get("/gyms/1/api/chatbot/faqs").get_json(),
+                         first_catalog)
+
+    def test_escrituras_simultaneas_catalogo(self):
+        admin = self.register()
+        token = self.token(admin, "/chatbot/faqs")
+        cookie = admin.get_cookie("session").value
+        def add(index):
+            with self.app.test_client() as client:
+                client.set_cookie("session", cookie)
+                return client.post("/chatbot/faqs/add", data={
+                    "csrf_token": token, "question": f"Concurrente {index}", "answer": "Prueba"
+                }).status_code
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(add, range(8))), [302] * 8)
+        catalog = admin.get("/api/chatbot/faqs").get_json()["faqs"]
+        questions = {item["question"] for item in catalog}
+        self.assertTrue({f"Concurrente {index}" for index in range(8)} <= questions)
+
+    def test_importacion_legacy_explicita_y_sin_sobrescritura(self):
+        self.register()
+        self.register("Gym Dos", "admin@dos.example")
+        source = os.path.join(os.path.dirname(__file__), "..", "chatbot_updates", "faqs.json")
+        runner = self.app.test_cli_runner()
+        args = ["import-chatbot-faqs", source, "--gym-id", "1"]
+        self.assertEqual(runner.invoke(args=args).exit_code, 0)
+        self.assertEqual(runner.invoke(args=args).exit_code, 1)
+        client = self.app.test_client()
+        for route, expected in (("/gyms/1/api/chatbot/faqs", True),
+                                ("/gyms/2/api/chatbot/faqs", False),
+                                ("/api/chatbot/faqs", False)):
+            self.assertEqual("10.000 CLP" in client.get(route).text, expected)
 
     def test_registro_crea_gimnasio_planes_y_sesion(self):
         c = self.register()
@@ -153,6 +196,19 @@ class Funcionalidad(Base):
         self.assertIn("Socio Nuevo", portal.get_data(as_text=True))
         self.assertIn("Mensual", portal.get_data(as_text=True))
         self.assertEqual(member.get("/members").status_code, 302)
+        self.assertNotIn('href="/chatbot/faqs"', portal.get_data(as_text=True))
+        self.assertEqual(member.get("/chatbot/faqs").status_code, 403)
+        catalog = member.get("/api/chatbot/faqs")
+        self.assertEqual(catalog.status_code, 200)
+        self.assertTrue(catalog.json["faqs"])
+        faq_id = catalog.json["faqs"][0]["id"]
+        for path in ("add", f"{faq_id}/update", f"{faq_id}/delete"):
+            with self.subTest(chatbot_action=path):
+                denied = self.post(member, f"/chatbot/faqs/{path}",
+                                   {"question": "Pregunta de prueba", "answer": "Respuesta de prueba"},
+                                   page="/my-gym")
+                self.assertEqual(denied.status_code, 403)
+        self.assertEqual(member.get("/api/chatbot/faqs").json, catalog.json)
         returning_member = self.app.test_client()
         login = self.post(returning_member, "/login", {
             "email": "persona@example.com",
@@ -234,7 +290,6 @@ class Seguridad(Base):
             migrated_app = create_app({
                 "TESTING": True,
                 "DATABASE": legacy_path,
-                "CHATBOT_FAQ_FILE": self.faq_path,
             })
             client = migrated_app.test_client()
             response = self.post(client, "/login", {
@@ -269,6 +324,7 @@ class Seguridad(Base):
                   page="/staff")
         staff = self.app.test_client()
         self.post(staff, "/login", {"email": "staff@uno.cl", "password": PASSWORD})
+        self.assertNotIn('href="/chatbot/faqs"', staff.get("/dashboard").get_data(as_text=True))
         for url in ("/staff", "/plans", "/audit", "/chatbot/faqs"):
             self.assertEqual(staff.get(url).status_code, 403, url)
 

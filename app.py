@@ -9,9 +9,10 @@ import os
 import re
 import secrets
 import sqlite3
-import tempfile
 import time
 from contextlib import closing
+
+import click
 from datetime import datetime, timedelta
 from functools import wraps
 
@@ -74,6 +75,11 @@ CREATE TABLE IF NOT EXISTS checkins(
   gym_id INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
   member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
   day TEXT NOT NULL, ts TEXT NOT NULL, UNIQUE(member_id, day));
+CREATE INDEX IF NOT EXISTS ix_members_gym_name ON members(gym_id,name,id);
+CREATE INDEX IF NOT EXISTS ix_checkins_gym_day_time ON checkins(gym_id,day,ts,id);
+CREATE TABLE IF NOT EXISTS chatbot_catalogs(
+  gym_id INTEGER PRIMARY KEY REFERENCES gyms(id) ON DELETE CASCADE,
+  catalog TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY, gym_id INTEGER, user_id INTEGER,
   action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
@@ -95,8 +101,7 @@ def clean(value, limit):
     return " ".join((value or "").split())[:limit]
 
 
-def read_chatbot_faqs():
-    path = current_app.config["CHATBOT_FAQ_FILE"]
+def read_legacy_faqs(path):
     with open(path, encoding="utf-8") as faq_file:
         content = faq_file.read()
     try:
@@ -116,45 +121,60 @@ def read_chatbot_faqs():
         faq_ids.append(item["id"])
     if len(set(faq_ids)) != len(faq_ids):
         raise RuntimeError("El archivo de preguntas del chatbot contiene identificadores duplicados.")
-    return faqs, hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return faqs
 
 
-def write_chatbot_faqs(faqs):
-    path = current_app.config["CHATBOT_FAQ_FILE"]
-    directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
-    temp_path = None
-    try:
-        fd, temp_path = tempfile.mkstemp(prefix=".chatbot-faqs-", suffix=".tmp",
-                                         dir=directory, text=True)
-        with os.fdopen(fd, "w", encoding="utf-8") as faq_file:
-            json.dump(faqs, faq_file, ensure_ascii=False, indent=2)
-            faq_file.write("\n")
-            faq_file.flush()
-            os.fsync(faq_file.fileno())
-        os.replace(temp_path, path)
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+GENERAL_FAQS = (
+    ("register-gym", "¿Cómo registro mi gimnasio en GymFlow?",
+     "Selecciona Crear cuenta y completa los datos del gimnasio y del administrador."),
+    ("find-gym", "¿Dónde consulto los datos de un gimnasio?",
+     "Abre su perfil en el listado de gimnasios para consultar sus planes y datos públicos."),
+)
+GYM_FAQS = (
+    ("plans", "¿Qué planes ofrecen y cuánto cuestan?", "Consulta los planes en el perfil público."),
+    ("enrollment", "¿Cuánto cuesta la inscripción?", "Confirma el valor con el gimnasio."),
+    ("hours", "¿Cuál es el horario de atención?", "Consulta el horario en el perfil del gimnasio."),
+    ("personal-training", "¿Hay entrenamiento personalizado?", "Consulta la disponibilidad con el gimnasio."),
+    ("location", "¿Dónde está ubicado el gimnasio?", "Consulta la dirección en su perfil público."),
+    ("members", "¿Cómo registro o renuevo una membresía?", "Consulta las opciones con el gimnasio."),
+    ("checkin", "¿Cómo funciona el check-in?", "El personal registra la asistencia de socios con membresía vigente."),
+    ("classes", "¿Cómo reservo una clase?", "Consulta las clases del gimnasio y solicita una reserva al personal."),
+    ("privacy", "¿Cómo se protegen mis datos?", "El acceso privado se restringe al gimnasio y según el rol."),
+)
 
 
-def update_chatbot_plan_faq(gym_id):
-    faqs, _version = read_chatbot_faqs()
+def read_chatbot_faqs(gym_id=None):
+    if gym_id is not None:
+        row = one("SELECT catalog FROM chatbot_catalogs WHERE gym_id=?", (gym_id,))
+        if row is not None:
+            return json.loads(row["catalog"])
+    defaults = GENERAL_FAQS if gym_id is None else GYM_FAQS
+    return [dict(id=key, question=question, answer=answer) for key, question, answer in defaults]
+
+
+def write_chatbot_faqs(gym_id, faqs):
+    db().execute(
+        "INSERT INTO chatbot_catalogs(gym_id,catalog) VALUES(?,?) "
+        "ON CONFLICT(gym_id) DO UPDATE SET catalog=excluded.catalog",
+        (gym_id, json.dumps(faqs, ensure_ascii=False)))
+
+
+def public_chatbot_faqs(gym_id):
+    faqs = read_chatbot_faqs(gym_id)
     plans_faq = next((item for item in faqs if item["id"] == "plans"), None)
-    if plans_faq is None:
-        return
-    plans = many("SELECT name,price,duration_days FROM plans WHERE gym_id=? "
-                 "ORDER BY duration_days", (gym_id,))
-    if plans:
+    if plans_faq is not None:
+        plans = many("SELECT name,price,duration_days FROM plans WHERE gym_id=? "
+                     "ORDER BY duration_days,id LIMIT 21", (gym_id,))
         details = "; ".join(
             f'{plan["name"]}: ${plan["price"]:,}'.replace(",", ".")
-            + f' CLP ({plan["duration_days"]} días)'
-            for plan in plans
-        )
-        plans_faq["answer"] = f"Planes disponibles: {details}."
-    else:
-        plans_faq["answer"] = "Por el momento, este gimnasio no tiene planes publicados."
-    write_chatbot_faqs(faqs)
+            + f' CLP ({plan["duration_days"]} días)' for plan in plans[:20])
+        if details:
+            plans_faq["answer"] += f" Planes disponibles: {details}."
+            if len(plans) > 20:
+                plans_faq["answer"] += " Consulta el listado completo en el perfil público."
+        else:
+            plans_faq["answer"] += " Actualmente no hay planes publicados."
+    return faqs
 
 
 def password_error(pw):
@@ -187,11 +207,12 @@ def run(sql, args=()):
     return cur
 
 
-def audit(action, detail="", gym_id=None, user_id=None):
+def audit(action, detail="", gym_id=None, user_id=None, *, commit=True):
     if g.get("user") is not None:
         gym_id = gym_id or g.user["gym_id"]
         user_id = user_id or g.user["id"]
-    run("INSERT INTO audit_log(gym_id,user_id,action,detail,ip,ts) VALUES(?,?,?,?,?,?)",
+    execute = run if commit else db().execute
+    execute("INSERT INTO audit_log(gym_id,user_id,action,detail,ip,ts) VALUES(?,?,?,?,?,?)",
         (gym_id, user_id, action, detail[:200], request.remote_addr or "",
          now().strftime("%Y-%m-%d %H:%M:%S")))
 
@@ -244,6 +265,7 @@ def get_plan(plan_id):
 def login_user(user):
     session.clear()
     session["uid"] = user["id"]
+    session["account"] = hashlib.sha256(user["password_hash"].encode()).hexdigest()
     session["csrf"] = secrets.token_urlsafe(32)
     session.permanent = True
 
@@ -260,10 +282,6 @@ def create_app(config=None):
         SECRET_KEY=secret or secrets.token_hex(32),
         DATABASE=os.environ.get("DATABASE_PATH",
                                 os.path.join(app.instance_path, "gymflow.db")),
-        CHATBOT_FAQ_FILE=os.environ.get(
-            "CHATBOT_FAQ_FILE",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "chatbot_updates", "faqs.json")),
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=os.environ.get("FORCE_HTTPS", "0") == "1",
@@ -280,6 +298,7 @@ def create_app(config=None):
     with closing(sqlite3.connect(app.config["DATABASE"])) as con:
         with con:
             con.executescript(SCHEMA)
+            con.execute("BEGIN IMMEDIATE")
             gym_columns = {row[1] for row in con.execute("PRAGMA table_info(gyms)")}
             for name in ("description", "address", "phone", "contact_email", "opening_hours"):
                 if name not in gym_columns:
@@ -310,8 +329,12 @@ def create_app(config=None):
         g.user = None
         uid = session.get("uid")
         if uid:
-            g.user = one("SELECT id,gym_id,email,role,member_id FROM users WHERE id=?", (uid,))
-            if g.user is None:
+            user = one("SELECT id,gym_id,email,role,member_id,password_hash FROM users WHERE id=?", (uid,))
+            if user and secrets.compare_digest(
+                    session.get("account", ""), hashlib.sha256(user["password_hash"].encode()).hexdigest()):
+                g.user = dict(user)
+                del g.user["password_hash"]
+            else:
                 session.clear()
         if request.method == "POST":
             expected = session.get("csrf", "")
@@ -392,9 +415,33 @@ def create_app(config=None):
     def health():
         return {"status": "ok"}
 
-    @app.get("/api/chatbot/faqs")
-    def chatbot_faq_api():
-        faqs, version = read_chatbot_faqs()
+    @app.cli.command("import-chatbot-faqs")
+    @click.argument("source", type=click.Path(exists=True, dir_okay=False))
+    @click.option("--gym-id", required=True, type=int)
+    def import_chatbot_faqs(source, gym_id):
+        """Importa un catálogo revisado a un gimnasio identificado."""
+        try:
+            faqs = read_legacy_faqs(source)
+        except (RuntimeError, OSError, UnicodeError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        with db():
+            db().execute("BEGIN IMMEDIATE")
+            if one("SELECT 1 FROM gyms WHERE id=?", (gym_id,)) is None:
+                raise click.ClickException("El gimnasio no existe.")
+            if one("SELECT 1 FROM chatbot_catalogs WHERE gym_id=?", (gym_id,)):
+                raise click.ClickException("El gimnasio ya tiene un catálogo guardado.")
+            write_chatbot_faqs(gym_id, faqs)
+        click.echo(f"Se importaron {len(faqs)} preguntas para el gimnasio {gym_id}.")
+
+    @app.get("/api/chatbot/faqs", defaults={"gym_id": None})
+    @app.get("/gyms/<int:gym_id>/api/chatbot/faqs")
+    def chatbot_faq_api(gym_id):
+        if gym_id is None and g.user:
+            gym_id = g.user["gym_id"]
+        elif gym_id is not None and one("SELECT 1 FROM gyms WHERE id=?", (gym_id,)) is None:
+            abort(404)
+        faqs = public_chatbot_faqs(gym_id)
+        version = hashlib.sha256(json.dumps(faqs, ensure_ascii=False).encode("utf-8")).hexdigest()
         response = jsonify(faqs=faqs, version=version)
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -402,64 +449,54 @@ def create_app(config=None):
     @app.get("/chatbot/faqs")
     @admin_required
     def chatbot_faqs():
-        faqs, _version = read_chatbot_faqs()
-        return render_template("chatbot_faqs.html", faqs=faqs)
+        return render_template("chatbot_faqs.html", faqs=read_chatbot_faqs(g.user["gym_id"]))
+
+    def save_faq(action, faq_id=None):
+        if action != "delete":
+            question = " ".join(request.form.get("question", "").split())
+            answer = " ".join(request.form.get("answer", "").split())
+            if not question or len(question) > 160 or not answer or len(answer) > 1200:
+                flash("Ingresa una pregunta (máx. 160 caracteres) y una respuesta (máx. 1200).", "error")
+                return redirect(url_for("chatbot_faqs"))
+        gym_id = g.user["gym_id"]
+        with db():
+            db().execute("BEGIN IMMEDIATE")
+            faqs = read_chatbot_faqs(gym_id)
+            faq = next((item for item in faqs if item["id"] == faq_id), None)
+            if action == "add":
+                if len(faqs) >= 40:
+                    flash("El catálogo admite hasta 40 preguntas.", "error")
+                    return redirect(url_for("chatbot_faqs"))
+                faq = dict(id=secrets.token_urlsafe(9), question=question, answer=answer)
+                faqs.append(faq)
+            elif faq is None:
+                abort(404)
+            elif action == "delete":
+                if len(faqs) == 1:
+                    flash("El catálogo debe conservar al menos una pregunta.", "error")
+                    return redirect(url_for("chatbot_faqs"))
+                faqs.remove(faq)
+            else:
+                faq.update(question=question, answer=answer)
+            write_chatbot_faqs(gym_id, faqs)
+            audit(f"chatbot_faq_{action}", f"pregunta pública: {faq['id']}", commit=False)
+        flash("Catálogo público actualizado.", "ok")
+        return redirect(url_for("chatbot_faqs"))
 
     @app.post("/chatbot/faqs/add")
     @admin_required
     def chatbot_faq_add():
-        question = " ".join(request.form.get("question", "").split())
-        answer = " ".join(request.form.get("answer", "").split())
-        if not question or len(question) > 160 or not answer or len(answer) > 1200:
-            flash("Ingresa una pregunta (máx. 160 caracteres) y una respuesta (máx. 1200).", "error")
-            return redirect(url_for("chatbot_faqs"))
-        faqs, _version = read_chatbot_faqs()
-        if len(faqs) >= 40:
-            flash("El catálogo admite hasta 40 preguntas.", "error")
-            return redirect(url_for("chatbot_faqs"))
-        faqs.append({
-            "id": secrets.token_urlsafe(9),
-            "question": question,
-            "answer": answer,
-        })
-        write_chatbot_faqs(faqs)
-        audit("chatbot_faq_add", "pregunta pública agregada")
-        flash("Pregunta agregada al catálogo público del chatbot.", "ok")
-        return redirect(url_for("chatbot_faqs"))
+        return save_faq("add")
 
     @app.post("/chatbot/faqs/<faq_id>/update")
     @admin_required
     def chatbot_faq_update(faq_id):
-        question = " ".join(request.form.get("question", "").split())
-        answer = " ".join(request.form.get("answer", "").split())
-        if not question or len(question) > 160 or not answer or len(answer) > 1200:
-            flash("Ingresa una pregunta (máx. 160 caracteres) y una respuesta (máx. 1200).", "error")
-            return redirect(url_for("chatbot_faqs"))
-        faqs, _version = read_chatbot_faqs()
-        faq = next((item for item in faqs if item["id"] == faq_id), None)
-        if faq is None:
-            abort(404)
-        faq["question"] = question
-        faq["answer"] = answer
-        write_chatbot_faqs(faqs)
-        audit("chatbot_faq_update", f"pregunta pública actualizada: {faq_id}")
-        flash("Pregunta y respuesta actualizadas.", "ok")
-        return redirect(url_for("chatbot_faqs"))
+        return save_faq("update", faq_id)
 
     @app.post("/chatbot/faqs/<faq_id>/delete")
     @admin_required
     def chatbot_faq_delete(faq_id):
-        faqs, _version = read_chatbot_faqs()
-        remaining = [item for item in faqs if item["id"] != faq_id]
-        if len(remaining) == len(faqs):
-            abort(404)
-        if not remaining:
-            flash("El catálogo debe conservar al menos una pregunta.", "error")
-        else:
-            write_chatbot_faqs(remaining)
-            audit("chatbot_faq_delete", f"pregunta pública eliminada: {faq_id}")
-            flash("Pregunta eliminada del catálogo público.", "ok")
-        return redirect(url_for("chatbot_faqs"))
+        return save_faq("delete", faq_id)
 
     @app.route("/gym/profile", methods=["GET", "POST"])
     @admin_required
@@ -535,30 +572,39 @@ def create_app(config=None):
                     selected_plan_id=request.form.get("plan_id", type=int),
                     member_name=member_name), 400
             ts = now().strftime("%Y-%m-%d %H:%M:%S")
-            if account_type == "owner":
-                gym_id = run("INSERT INTO gyms(name,created_at) VALUES(?,?)", (gym, ts)).lastrowid
-                uid = run("INSERT INTO users(gym_id,email,password_hash,role,created_at) "
-                          "VALUES(?,?,?,?,?)",
-                          (gym_id, email, generate_password_hash(pw), "admin", ts)).lastrowid
-                for n, p, d in (("Mensual", 30000, 30), ("Trimestral", 80000, 90),
-                                ("Anual", 280000, 365)):
-                    run("INSERT INTO plans(gym_id,name,price,duration_days) VALUES(?,?,?,?)",
-                        (gym_id, n, p, d))
-                audit("register", f"gimnasio '{gym}' creado", gym_id=gym_id, user_id=uid)
-            else:
-                gym_id = selected_plan["gym_id"]
-                start = today()
-                end = start + timedelta(days=selected_plan["duration_days"])
-                member_id = run(
-                    "INSERT INTO members(gym_id,name,email,plan_id,start_date,end_date,consent_at,created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    (gym_id, member_name, email, selected_plan["id"], start.isoformat(),
-                     end.isoformat(), ts, ts)).lastrowid
-                uid = run("INSERT INTO users(gym_id,email,password_hash,role,member_id,created_at) "
-                          "VALUES(?,?,?,?,?,?)",
-                          (gym_id, email, generate_password_hash(pw), "member", member_id, ts)).lastrowid
-                audit("member_enroll", f"socio #{member_id}", gym_id=gym_id, user_id=uid)
-            login_user({"id": uid})
+            password_hash = generate_password_hash(pw)
+            try:
+                with db():
+                    if account_type == "owner":
+                        gym_id = db().execute("INSERT INTO gyms(name,created_at) VALUES(?,?)", (gym, ts)).lastrowid
+                        uid = db().execute("INSERT INTO users(gym_id,email,password_hash,role,created_at) "
+                                  "VALUES(?,?,?,?,?)",
+                                  (gym_id, email, password_hash, "admin", ts)).lastrowid
+                        for n, p, d in (("Mensual", 30000, 30), ("Trimestral", 80000, 90),
+                                        ("Anual", 280000, 365)):
+                            db().execute("INSERT INTO plans(gym_id,name,price,duration_days) VALUES(?,?,?,?)",
+                                (gym_id, n, p, d))
+                        audit("register", f"gimnasio '{gym}' creado", gym_id=gym_id, user_id=uid, commit=False)
+                    else:
+                        gym_id = selected_plan["gym_id"]
+                        start = today()
+                        end = start + timedelta(days=selected_plan["duration_days"])
+                        member_id = db().execute(
+                            "INSERT INTO members(gym_id,name,email,plan_id,start_date,end_date,consent_at,created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?)",
+                            (gym_id, member_name, email, selected_plan["id"], start.isoformat(),
+                             end.isoformat(), ts, ts)).lastrowid
+                        uid = db().execute("INSERT INTO users(gym_id,email,password_hash,role,member_id,created_at) "
+                                  "VALUES(?,?,?,?,?,?)",
+                                  (gym_id, email, password_hash, "member", member_id, ts)).lastrowid
+                        audit("member_enroll", f"socio #{member_id}", gym_id=gym_id, user_id=uid, commit=False)
+            except sqlite3.IntegrityError:
+                flash("No se pudo crear la cuenta con esos datos.", "error")
+                return render_template(
+                    "register.html", gym_name=gym, email=email, account_type=account_type,
+                    gyms=gyms, selected_gym_id=None, selected_plan_id=None,
+                    member_name=member_name), 400
+            login_user({"id": uid, "password_hash": password_hash})
             flash("¡Inscripción completada! Ya puedes consultar los datos de tu membresía.", "ok")
             return redirect(url_for("member_portal" if account_type == "member" else "dashboard"))
         selected_gym_id = request.args.get("gym_id", type=int)
@@ -577,22 +623,42 @@ def create_app(config=None):
             email = clean(request.form.get("email"), 120).lower()
             pw = request.form.get("password", "")[:200]
             user = one("SELECT * FROM users WHERE email=?", (email,))
-            if user and user["locked_until"] > time.time():
-                audit("login_locked", email, gym_id=user["gym_id"], user_id=user["id"])
-                flash("Cuenta bloqueada temporalmente por intentos fallidos. Intenta más tarde.", "error")
-                return render_template("login.html"), 429
-            valid = check_password_hash(user["password_hash"] if user else DUMMY_HASH, pw)
-            if user and valid:
-                run("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?", (user["id"],))
-                login_user(user)
-                audit("login_ok", "", gym_id=user["gym_id"], user_id=user["id"])
-                return redirect(url_for("member_portal" if user["role"] == "member" else "dashboard"))
             if user:
-                attempts = user["failed_attempts"] + 1
-                locked = time.time() + LOCK_SECONDS if attempts >= MAX_ATTEMPTS else 0
-                run("UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?",
-                    (0 if locked else attempts, locked, user["id"]))
-                audit("login_fail", email, gym_id=user["gym_id"], user_id=user["id"])
+                if user["locked_until"] > time.time():
+                    audit("login_locked", email, gym_id=user["gym_id"], user_id=user["id"])
+                    flash("Cuenta bloqueada temporalmente por intentos fallidos. Intenta más tarde.", "error")
+                    return render_template("login.html"), 429
+                checked_hash = user["password_hash"]
+                valid = check_password_hash(checked_hash, pw)
+                with db():
+                    db().execute("BEGIN IMMEDIATE")
+                    user = one("SELECT * FROM users WHERE id=? AND email=?", (user["id"], email))
+                    if user:
+                        timestamp = time.time()
+                        if user["locked_until"] > timestamp:
+                            audit("login_locked", email, gym_id=user["gym_id"],
+                                  user_id=user["id"], commit=False)
+                            flash("Cuenta bloqueada temporalmente por intentos fallidos. Intenta más tarde.",
+                                  "error")
+                            return render_template("login.html"), 429
+                        if valid and secrets.compare_digest(user["password_hash"], checked_hash):
+                            db().execute("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?",
+                                         (user["id"],))
+                            audit("login_ok", "", gym_id=user["gym_id"], user_id=user["id"],
+                                  commit=False)
+                        else:
+                            valid = False
+                            attempts = user["failed_attempts"] + 1
+                            locked = timestamp + LOCK_SECONDS if attempts >= MAX_ATTEMPTS else 0
+                            db().execute("UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?",
+                                         (0 if locked else attempts, locked, user["id"]))
+                            audit("login_fail", email, gym_id=user["gym_id"], user_id=user["id"],
+                                  commit=False)
+                if user and valid:
+                    login_user(user)
+                    return redirect(url_for("member_portal" if user["role"] == "member" else "dashboard"))
+            else:
+                check_password_hash(DUMMY_HASH, pw)
             flash("Correo o contraseña incorrectos.", "error")
             return render_template("login.html"), 401
         return render_template("login.html")
@@ -726,17 +792,19 @@ def create_app(config=None):
     @app.post("/members/<int:member_id>/renew")
     @login_required
     def member_renew(member_id):
-        m = get_member(member_id)
-        plan = get_plan(request.form.get("plan_id", type=int))
-        if plan is None:
-            flash("Selecciona un plan válido.", "error")
-        else:
-            base = max(today(), datetime.strptime(m["end_date"], "%Y-%m-%d").date())
-            new_end = base + timedelta(days=plan["duration_days"])
-            run("UPDATE members SET plan_id=?, end_date=? WHERE id=? AND gym_id=?",
-                (plan["id"], new_end.isoformat(), m["id"], g.user["gym_id"]))
-            audit("member_renew", f"socio #{m['id']} hasta {new_end}")
-            flash(f"Membresía renovada hasta {new_end.isoformat()}.", "ok")
+        with db():
+            db().execute("BEGIN IMMEDIATE")
+            m = get_member(member_id)
+            plan = get_plan(request.form.get("plan_id", type=int))
+            if plan is None:
+                flash("Selecciona un plan válido.", "error")
+            else:
+                base = max(today(), datetime.strptime(m["end_date"], "%Y-%m-%d").date())
+                new_end = base + timedelta(days=plan["duration_days"])
+                db().execute("UPDATE members SET plan_id=?, end_date=? WHERE id=? AND gym_id=?",
+                             (plan["id"], new_end.isoformat(), m["id"], g.user["gym_id"]))
+                audit("member_renew", f"socio #{m['id']} hasta {new_end}", commit=False)
+                flash(f"Membresía renovada hasta {new_end.isoformat()}.", "ok")
         return redirect(url_for("member_detail", member_id=m["id"]))
 
     @app.post("/members/<int:member_id>/delete")
@@ -763,7 +831,6 @@ def create_app(config=None):
             else:
                 run("INSERT INTO plans(gym_id,name,price,duration_days) VALUES(?,?,?,?)",
                     (gid, name, price, days))
-                update_chatbot_plan_faq(gid)
                 audit("plan_create", name)
                 flash("Plan creado.", "ok")
                 return redirect(url_for("plans"))
@@ -777,7 +844,6 @@ def create_app(config=None):
             abort(404)
         try:
             run("DELETE FROM plans WHERE id=? AND gym_id=?", (plan_id, g.user["gym_id"]))
-            update_chatbot_plan_faq(g.user["gym_id"])
             audit("plan_delete", f"plan #{plan_id}")
             flash("Plan eliminado.", "ok")
         except sqlite3.IntegrityError:
@@ -790,23 +856,46 @@ def create_app(config=None):
     def checkin():
         gid, t = g.user["gym_id"], today().isoformat()
         if request.method == "POST":
-            m = get_member(request.form.get("member_id", type=int) or 0)
-            if m["end_date"] < t:
-                audit("checkin_denied", f"socio #{m['id']} membresía vencida")
-                flash(f"Acceso denegado: la membresía de {m['name']} venció el {m['end_date']}.", "error")
-            else:
-                try:
-                    run("INSERT INTO checkins(gym_id,member_id,day,ts) VALUES(?,?,?,?)",
+            with db():
+                db().execute("BEGIN IMMEDIATE")
+                m = get_member(request.form.get("member_id", type=int) or 0)
+                if m["end_date"] < t:
+                    audit("checkin_denied", f"socio #{m['id']} membresía vencida", commit=False)
+                    flash(f"Acceso denegado: la membresía de {m['name']} venció el {m['end_date']}.", "error")
+                else:
+                    cur = db().execute(
+                        "INSERT INTO checkins(gym_id,member_id,day,ts) VALUES(?,?,?,?) "
+                        "ON CONFLICT(member_id,day) DO NOTHING",
                         (gid, m["id"], t, now().strftime("%H:%M:%S")))
-                    audit("checkin", f"socio #{m['id']}")
-                    flash(f"Ingreso registrado: {m['name']}.", "ok")
-                except sqlite3.IntegrityError:
-                    flash(f"{m['name']} ya registró su ingreso hoy.", "info")
+                    if cur.rowcount:
+                        audit("checkin", f"socio #{m['id']}", commit=False)
+                        flash(f"Ingreso registrado: {m['name']}.", "ok")
+                    else:
+                        flash(f"{m['name']} ya registró su ingreso hoy.", "info")
             return redirect(url_for("checkin"))
-        options = many("SELECT id,name,end_date FROM members WHERE gym_id=? ORDER BY name", (gid,))
+        query = clean(request.args.get("q"), 60)
+        page = max(1, request.args.get("page", default=1, type=int))
+        visit_page = max(1, request.args.get("visits", default=1, type=int))
+        page_size = 100
+        filters = "gym_id=?"
+        args = [gid]
+        if query:
+            filters += " AND (name LIKE ? OR email LIKE ?)"
+            args.extend((f"%{query}%", f"%{query}%"))
+        total_options = one(f"SELECT count(*) AS n FROM members WHERE {filters}", args)["n"]
+        total_visits = one("SELECT count(*) AS n FROM checkins WHERE gym_id=? AND day=?",
+                           (gid, t))["n"]
+        page = min(page, max(1, (total_options + page_size - 1) // page_size))
+        visit_page = min(visit_page, max(1, (total_visits + page_size - 1) // page_size))
+        options = many(f"SELECT id,name,end_date FROM members WHERE {filters} "
+                       "ORDER BY name,id LIMIT ? OFFSET ?", (*args, page_size, (page - 1) * page_size))
         visits = many("SELECT c.ts, m.name FROM checkins c JOIN members m ON m.id=c.member_id "
-                      "WHERE c.gym_id=? AND c.day=? ORDER BY c.ts DESC", (gid, t))
-        return render_template("checkin.html", options=options, visits=visits)
+                      "WHERE c.gym_id=? AND c.day=? ORDER BY c.ts DESC,c.id DESC LIMIT ? OFFSET ?",
+                      (gid, t, page_size, (visit_page - 1) * page_size))
+        return render_template("checkin.html", options=options, visits=visits, q=query,
+                               page=page, visit_page=visit_page, total_visits=total_visits,
+                               more_options=page * page_size < total_options,
+                               more_visits=visit_page * page_size < total_visits)
 
     # ------------------------------------------------------------------- clases
     @app.route("/classes", methods=["GET", "POST"])
@@ -854,33 +943,39 @@ def create_app(config=None):
     @app.post("/classes/<int:class_id>/book")
     @login_required
     def class_book(class_id):
-        c = get_class(class_id)
-        m = get_member(request.form.get("member_id", type=int) or 0)
-        if m["end_date"] < today().isoformat():
-            flash("La membresía del socio está vencida.", "error")
-        else:
-            try:
-                cur = run("INSERT INTO bookings(gym_id,class_id,member_id) "
-                          "SELECT ?, c.id, ? FROM classes c WHERE c.id=? AND c.gym_id=? "
-                          "AND (SELECT COUNT(*) FROM bookings b WHERE b.class_id=c.id) < c.capacity",
-                          (g.user["gym_id"], m["id"], c["id"], g.user["gym_id"]))
+        gid = g.user["gym_id"]
+        with db():
+            db().execute("BEGIN IMMEDIATE")
+            c = get_class(class_id)
+            m = get_member(request.form.get("member_id", type=int) or 0)
+            if m["end_date"] < today().isoformat():
+                flash("La membresía del socio está vencida.", "error")
+            elif one("SELECT 1 FROM bookings WHERE class_id=? AND member_id=?", (class_id, m["id"])):
+                flash("El socio ya tiene una reserva en esta clase.", "info")
+            else:
+                cur = db().execute(
+                    "INSERT INTO bookings(gym_id,class_id,member_id) "
+                    "SELECT ?, c.id, ? FROM classes c WHERE c.id=? AND c.gym_id=? "
+                    "AND (SELECT COUNT(*) FROM bookings b WHERE b.class_id=c.id) < c.capacity",
+                    (gid, m["id"], class_id, gid))
                 if cur.rowcount == 0:
                     flash("La clase no tiene cupos disponibles.", "error")
                 else:
-                    audit("booking_create", f"clase #{c['id']} socio #{m['id']}")
+                    audit("booking_create", f"clase #{class_id} socio #{m['id']}", commit=False)
                     flash(f"Reserva confirmada para {m['name']}.", "ok")
-            except sqlite3.IntegrityError:
-                flash("El socio ya tiene una reserva en esta clase.", "info")
         return redirect(url_for("class_detail", class_id=c["id"]))
 
     @app.post("/bookings/<int:booking_id>/cancel")
     @login_required
     def booking_cancel(booking_id):
-        b = one("SELECT * FROM bookings WHERE id=? AND gym_id=?", (booking_id, g.user["gym_id"]))
-        if b is None:
-            abort(404)
-        run("DELETE FROM bookings WHERE id=? AND gym_id=?", (b["id"], g.user["gym_id"]))
-        audit("booking_cancel", f"reserva #{b['id']}")
+        with db():
+            db().execute("BEGIN IMMEDIATE")
+            gid = g.user["gym_id"]
+            b = one("SELECT class_id FROM bookings WHERE id=? AND gym_id=?", (booking_id, gid))
+            if b is None:
+                abort(404)
+            db().execute("DELETE FROM bookings WHERE id=? AND gym_id=?", (booking_id, gid))
+            audit("booking_cancel", f"reserva #{booking_id}", commit=False)
         flash("Reserva cancelada.", "ok")
         return redirect(url_for("class_detail", class_id=b["class_id"]))
 

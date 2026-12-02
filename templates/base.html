@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}GymFlow{% endblock %} · GymFlow</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
 </head>
 <body>
 <header class="top">
@@ -54,7 +55,7 @@
 </main>
 <footer>GymFlow · prototipo académico de Ingeniería de Software · SaaS multi-tenant</footer>
 <section class="chatbot" aria-label="Asistente de ayuda"
-         data-faq-url="{{ url_for('chatbot_faq_api') }}">
+         data-faq-url="{{ url_for('chatbot_faq_api', gym_id=request.view_args['gym_id']) if request.endpoint == 'public_gym' else url_for('chatbot_faq_api') }}">
   <div class="chatbot-panel" id="chatbot-panel" hidden>
     <div class="chatbot-heading">
       <div>
