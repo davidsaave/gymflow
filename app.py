@@ -16,8 +16,15 @@ import click
 from datetime import datetime, timedelta
 from functools import wraps
 
+from database import (
+    INTEGRITY_ERRORS,
+    connect_postgres,
+    connect_sqlite,
+    validate_test_database_url,
+)
 from flask import (Flask, abort, current_app, flash, g, redirect,
                    jsonify, render_template, request, session, url_for)
+from migrations import LATEST_VERSION, run_migrations
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -85,7 +92,6 @@ CREATE TABLE IF NOT EXISTS audit_log(
   action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
   ip TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL);
 """
-
 
 # ---------------------------------------------------------------- utilidades
 def now():
@@ -187,10 +193,23 @@ def password_error(pw):
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(current_app.config["DATABASE"])
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        if current_app.config.get("DATABASE_URL"):
+            g.db = connect_postgres(current_app.config["DATABASE_URL"])
+        else:
+            g.db = connect_sqlite(current_app.config["DATABASE"])
     return g.db
+
+
+def atomic():
+    return db().transaction()
+
+
+def insert_id(statement, args=()):
+    cursor = db().execute(statement.rstrip().rstrip(";") + " RETURNING id", args)
+    row = cursor.fetchone()
+    if row is None:
+        raise RuntimeError("La inserción no devolvió un identificador.")
+    return row["id"]
 
 
 def one(sql, args=()):
@@ -280,6 +299,8 @@ def create_app(config=None):
         raise RuntimeError("Define la variable de entorno SECRET_KEY en produccion.")
     app.config.update(
         SECRET_KEY=secret or secrets.token_hex(32),
+        DATABASE_URL=os.environ.get("DATABASE_URL"),
+        MIGRATION_DATABASE_URL=os.environ.get("MIGRATION_DATABASE_URL"),
         DATABASE=os.environ.get("DATABASE_PATH",
                                 os.path.join(app.instance_path, "gymflow.db")),
         SESSION_COOKIE_HTTPONLY=True,
@@ -290,52 +311,83 @@ def create_app(config=None):
     )
     if config:
         app.config.update(config)
+    if app.config["TESTING"]:
+        test_url = os.environ.get("TEST_DATABASE_URL")
+        if config and config.get("DATABASE_URL") not in (None, test_url):
+            raise RuntimeError("Las pruebas solo pueden usar TEST_DATABASE_URL.")
+        if config and "DATABASE" in config:
+            app.config["DATABASE_URL"] = None
+        else:
+            if not test_url:
+                raise RuntimeError(
+                    "Las pruebas requieren DATABASE aislada o TEST_DATABASE_URL.")
+            validate_test_database_url(test_url, os.environ.get("DATABASE_URL"))
+            app.config["DATABASE_URL"] = test_url
+    if app.config["DATABASE_URL"] is not None and not app.config["DATABASE_URL"].strip():
+        raise RuntimeError("DATABASE_URL está definida pero vacía.")
     if os.environ.get("TRUST_PROXY") == "1":
         # Detras del proxy del proveedor (Render) la IP real del cliente viene en
         # X-Forwarded-For; solo se confia en ella cuando se activa explicitamente.
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-    os.makedirs(os.path.dirname(app.config["DATABASE"]) or ".", exist_ok=True)
-    with closing(sqlite3.connect(app.config["DATABASE"])) as con:
-        with con:
-            con.executescript(SCHEMA)
-            con.execute("BEGIN IMMEDIATE")
-            gym_columns = {row[1] for row in con.execute("PRAGMA table_info(gyms)")}
-            for name in ("description", "address", "phone", "contact_email", "opening_hours"):
-                if name not in gym_columns:
-                    con.execute(f"ALTER TABLE gyms ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
-            user_schema = con.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()[0]
-            user_columns = {row[1] for row in con.execute("PRAGMA table_info(users)")}
-            if "'member'" not in user_schema or "member_id" not in user_columns:
-                con.execute(
-                    "CREATE TABLE users_new("
-                    "id INTEGER PRIMARY KEY,"
-                    "gym_id INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,"
-                    "email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,"
-                    "role TEXT NOT NULL CHECK(role IN ('admin','staff','member')),"
-                    "member_id INTEGER REFERENCES members(id) ON DELETE CASCADE,"
-                    "failed_attempts INTEGER NOT NULL DEFAULT 0,"
-                    "locked_until REAL NOT NULL DEFAULT 0,created_at TEXT NOT NULL)")
-                con.execute(
-                    "INSERT INTO users_new(id,gym_id,email,password_hash,role,failed_attempts,"
-                    "locked_until,created_at) "
-                    "SELECT id,gym_id,email,password_hash,role,failed_attempts,locked_until,created_at "
-                    "FROM users")
-                con.execute("DROP TABLE users")
-                con.execute("ALTER TABLE users_new RENAME TO users")
+    if not app.config["DATABASE_URL"]:
+        os.makedirs(os.path.dirname(app.config["DATABASE"]) or ".", exist_ok=True)
+        with closing(sqlite3.connect(app.config["DATABASE"])) as con:
+            with con:
+                con.executescript(SCHEMA)
+                con.execute("BEGIN IMMEDIATE")
+                gym_columns = {row[1] for row in con.execute("PRAGMA table_info(gyms)")}
+                for name in ("description", "address", "phone", "contact_email", "opening_hours"):
+                    if name not in gym_columns:
+                        con.execute(f"ALTER TABLE gyms ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+                user_schema = con.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()[0]
+                user_columns = {row[1] for row in con.execute("PRAGMA table_info(users)")}
+                if "'member'" not in user_schema or "member_id" not in user_columns:
+                    con.execute(
+                        "CREATE TABLE users_new("
+                        "id INTEGER PRIMARY KEY,"
+                        "gym_id INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,"
+                        "email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,"
+                        "role TEXT NOT NULL CHECK(role IN ('admin','staff','member')),"
+                        "member_id INTEGER REFERENCES members(id) ON DELETE CASCADE,"
+                        "failed_attempts INTEGER NOT NULL DEFAULT 0,"
+                        "locked_until REAL NOT NULL DEFAULT 0,created_at TEXT NOT NULL)")
+                    con.execute(
+                        "INSERT INTO users_new(id,gym_id,email,password_hash,role,failed_attempts,"
+                        "locked_until,created_at) "
+                        "SELECT id,gym_id,email,password_hash,role,failed_attempts,locked_until,created_at "
+                        "FROM users")
+                    con.execute("DROP TABLE users")
+                    con.execute("ALTER TABLE users_new RENAME TO users")
+
+    @app.cli.command("db-upgrade")
+    @click.option("--allow-remote", is_flag=True)
+    def db_upgrade(allow_remote):
+        database_url = app.config["MIGRATION_DATABASE_URL"] or app.config["DATABASE_URL"]
+        if not database_url:
+            raise click.ClickException(
+                "Define MIGRATION_DATABASE_URL con un usuario de migraciones autorizado.")
+        try:
+            versions = run_migrations(database_url, allow_remote=allow_remote)
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"Migraciones aplicadas: {', '.join(map(str, versions)) or 'sin cambios'}.")
 
     @app.before_request
     def load_user_and_check_csrf():
         g.user = None
         uid = session.get("uid")
         if uid:
+            db().set_context(user_id=uid)
             user = one("SELECT id,gym_id,email,role,member_id,password_hash FROM users WHERE id=?", (uid,))
             if user and secrets.compare_digest(
                     session.get("account", ""), hashlib.sha256(user["password_hash"].encode()).hexdigest()):
                 g.user = dict(user)
                 del g.user["password_hash"]
+                db().set_context(gym_id=user["gym_id"], user_id=user["id"])
             else:
                 session.clear()
+                db().set_context()
         if request.method == "POST":
             expected = session.get("csrf", "")
             sent = request.form.get("csrf_token", "")
@@ -413,6 +465,12 @@ def create_app(config=None):
 
     @app.get("/health")
     def health():
+        if app.config["DATABASE_URL"]:
+            version = one("SELECT MAX(version) AS version FROM schema_migrations")
+            if version is None or version["version"] != LATEST_VERSION:
+                return {"status": "error", "reason": "migration_required"}, 503
+        else:
+            one("SELECT 1")
         return {"status": "ok"}
 
     @app.cli.command("import-chatbot-faqs")
@@ -424,8 +482,9 @@ def create_app(config=None):
             faqs = read_legacy_faqs(source)
         except (RuntimeError, OSError, UnicodeError) as exc:
             raise click.ClickException(str(exc)) from exc
-        with db():
-            db().execute("BEGIN IMMEDIATE")
+        db().set_context(gym_id=gym_id)
+        with atomic():
+            db().lock_row("gyms", gym_id, gym_id)
             if one("SELECT 1 FROM gyms WHERE id=?", (gym_id,)) is None:
                 raise click.ClickException("El gimnasio no existe.")
             if one("SELECT 1 FROM chatbot_catalogs WHERE gym_id=?", (gym_id,)):
@@ -459,8 +518,8 @@ def create_app(config=None):
                 flash("Ingresa una pregunta (máx. 160 caracteres) y una respuesta (máx. 1200).", "error")
                 return redirect(url_for("chatbot_faqs"))
         gym_id = g.user["gym_id"]
-        with db():
-            db().execute("BEGIN IMMEDIATE")
+        with atomic():
+            db().lock_row("gyms", gym_id, gym_id)
             faqs = read_chatbot_faqs(gym_id)
             faq = next((item for item in faqs if item["id"] == faq_id), None)
             if action == "add":
@@ -562,6 +621,11 @@ def create_app(config=None):
                     error = "Selecciona un gimnasio y un plan disponibles."
                 elif not request.form.get("consent"):
                     error = "Debes aceptar el tratamiento de tus datos para inscribirte."
+            if not error:
+                db().set_context(
+                    gym_id=selected_plan["gym_id"] if selected_plan else None,
+                    login_email=email,
+                )
             if not error and one("SELECT 1 FROM users WHERE email=?", (email,)):
                 error = "No se pudo crear la cuenta con esos datos."
             if error:
@@ -574,12 +638,15 @@ def create_app(config=None):
             ts = now().strftime("%Y-%m-%d %H:%M:%S")
             password_hash = generate_password_hash(pw)
             try:
-                with db():
+                with atomic():
                     if account_type == "owner":
-                        gym_id = db().execute("INSERT INTO gyms(name,created_at) VALUES(?,?)", (gym, ts)).lastrowid
-                        uid = db().execute("INSERT INTO users(gym_id,email,password_hash,role,created_at) "
-                                  "VALUES(?,?,?,?,?)",
-                                  (gym_id, email, password_hash, "admin", ts)).lastrowid
+                        gym_id = insert_id(
+                            "INSERT INTO gyms(name,created_at) VALUES(?,?)", (gym, ts))
+                        db().set_context(gym_id=gym_id, login_email=email)
+                        uid = insert_id(
+                            "INSERT INTO users(gym_id,email,password_hash,role,created_at) "
+                            "VALUES(?,?,?,?,?)",
+                            (gym_id, email, password_hash, "admin", ts))
                         for n, p, d in (("Mensual", 30000, 30), ("Trimestral", 80000, 90),
                                         ("Anual", 280000, 365)):
                             db().execute("INSERT INTO plans(gym_id,name,price,duration_days) VALUES(?,?,?,?)",
@@ -587,18 +654,20 @@ def create_app(config=None):
                         audit("register", f"gimnasio '{gym}' creado", gym_id=gym_id, user_id=uid, commit=False)
                     else:
                         gym_id = selected_plan["gym_id"]
+                        db().set_context(gym_id=gym_id, login_email=email)
                         start = today()
                         end = start + timedelta(days=selected_plan["duration_days"])
-                        member_id = db().execute(
+                        member_id = insert_id(
                             "INSERT INTO members(gym_id,name,email,plan_id,start_date,end_date,consent_at,created_at) "
                             "VALUES(?,?,?,?,?,?,?,?)",
                             (gym_id, member_name, email, selected_plan["id"], start.isoformat(),
-                             end.isoformat(), ts, ts)).lastrowid
-                        uid = db().execute("INSERT INTO users(gym_id,email,password_hash,role,member_id,created_at) "
-                                  "VALUES(?,?,?,?,?,?)",
-                                  (gym_id, email, password_hash, "member", member_id, ts)).lastrowid
+                             end.isoformat(), ts, ts))
+                        uid = insert_id(
+                            "INSERT INTO users(gym_id,email,password_hash,role,member_id,created_at) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (gym_id, email, password_hash, "member", member_id, ts))
                         audit("member_enroll", f"socio #{member_id}", gym_id=gym_id, user_id=uid, commit=False)
-            except sqlite3.IntegrityError:
+            except INTEGRITY_ERRORS:
                 flash("No se pudo crear la cuenta con esos datos.", "error")
                 return render_template(
                     "register.html", gym_name=gym, email=email, account_type=account_type,
@@ -622,16 +691,19 @@ def create_app(config=None):
         if request.method == "POST":
             email = clean(request.form.get("email"), 120).lower()
             pw = request.form.get("password", "")[:200]
+            db().set_context(login_email=email)
             user = one("SELECT * FROM users WHERE email=?", (email,))
             if user:
+                db().set_context(
+                    gym_id=user["gym_id"], user_id=user["id"], login_email=email)
                 if user["locked_until"] > time.time():
                     audit("login_locked", email, gym_id=user["gym_id"], user_id=user["id"])
                     flash("Cuenta bloqueada temporalmente por intentos fallidos. Intenta más tarde.", "error")
                     return render_template("login.html"), 429
                 checked_hash = user["password_hash"]
                 valid = check_password_hash(checked_hash, pw)
-                with db():
-                    db().execute("BEGIN IMMEDIATE")
+                with atomic():
+                    db().lock_row("users", user["id"], user["gym_id"])
                     user = one("SELECT * FROM users WHERE id=? AND email=?", (user["id"], email))
                     if user:
                         timestamp = time.time()
@@ -745,10 +817,11 @@ def create_app(config=None):
                 start = today()
                 end = start + timedelta(days=plan["duration_days"])
                 stamp = now().strftime("%Y-%m-%d %H:%M:%S")
-                mid = run("INSERT INTO members(gym_id,name,email,phone,plan_id,start_date,end_date,"
-                          "consent_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                          (gid, *data, plan["id"], start.isoformat(), end.isoformat(),
-                           stamp, stamp)).lastrowid
+                mid = insert_id(
+                    "INSERT INTO members(gym_id,name,email,phone,plan_id,start_date,end_date,"
+                    "consent_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (gid, *data, plan["id"], start.isoformat(), end.isoformat(),
+                     stamp, stamp))
                 audit("member_create", f"socio #{mid}")
                 flash("Socio registrado.", "ok")
                 return redirect(url_for("members"))
@@ -792,8 +865,8 @@ def create_app(config=None):
     @app.post("/members/<int:member_id>/renew")
     @login_required
     def member_renew(member_id):
-        with db():
-            db().execute("BEGIN IMMEDIATE")
+        with atomic():
+            db().lock_row("members", member_id, g.user["gym_id"])
             m = get_member(member_id)
             plan = get_plan(request.form.get("plan_id", type=int))
             if plan is None:
@@ -846,7 +919,7 @@ def create_app(config=None):
             run("DELETE FROM plans WHERE id=? AND gym_id=?", (plan_id, g.user["gym_id"]))
             audit("plan_delete", f"plan #{plan_id}")
             flash("Plan eliminado.", "ok")
-        except sqlite3.IntegrityError:
+        except INTEGRITY_ERRORS:
             flash("No se puede eliminar: hay socios usando este plan.", "error")
         return redirect(url_for("plans"))
 
@@ -856,9 +929,10 @@ def create_app(config=None):
     def checkin():
         gid, t = g.user["gym_id"], today().isoformat()
         if request.method == "POST":
-            with db():
-                db().execute("BEGIN IMMEDIATE")
-                m = get_member(request.form.get("member_id", type=int) or 0)
+            with atomic():
+                member_id = request.form.get("member_id", type=int) or 0
+                db().lock_row("members", member_id, gid)
+                m = get_member(member_id)
                 if m["end_date"] < t:
                     audit("checkin_denied", f"socio #{m['id']} membresía vencida", commit=False)
                     flash(f"Acceso denegado: la membresía de {m['name']} venció el {m['end_date']}.", "error")
@@ -944,10 +1018,12 @@ def create_app(config=None):
     @login_required
     def class_book(class_id):
         gid = g.user["gym_id"]
-        with db():
-            db().execute("BEGIN IMMEDIATE")
+        with atomic():
+            db().lock_row("classes", class_id, gid)
             c = get_class(class_id)
-            m = get_member(request.form.get("member_id", type=int) or 0)
+            member_id = request.form.get("member_id", type=int) or 0
+            db().lock_row("members", member_id, gid)
+            m = get_member(member_id)
             if m["end_date"] < today().isoformat():
                 flash("La membresía del socio está vencida.", "error")
             elif one("SELECT 1 FROM bookings WHERE class_id=? AND member_id=?", (class_id, m["id"])):
@@ -968,8 +1044,7 @@ def create_app(config=None):
     @app.post("/bookings/<int:booking_id>/cancel")
     @login_required
     def booking_cancel(booking_id):
-        with db():
-            db().execute("BEGIN IMMEDIATE")
+        with atomic():
             gid = g.user["gym_id"]
             b = one("SELECT class_id FROM bookings WHERE id=? AND gym_id=?", (booking_id, gid))
             if b is None:
@@ -995,16 +1070,23 @@ def create_app(config=None):
                 error = "Rol inválido."
             else:
                 error = password_error(pw)
+            db().set_context(
+                gym_id=gid, user_id=g.user["id"], login_email=email)
             if not error and one("SELECT 1 FROM users WHERE email=?", (email,)):
                 error = "No se pudo crear el usuario con esos datos."
             if error:
                 flash(error, "error")
             else:
-                run("INSERT INTO users(gym_id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
-                    (gid, email, generate_password_hash(pw), role, now().strftime("%Y-%m-%d %H:%M:%S")))
-                audit("user_create", f"{email} ({role})")
-                flash("Usuario creado.", "ok")
-                return redirect(url_for("staff"))
+                cur = run(
+                    "INSERT INTO users(gym_id,email,password_hash,role,created_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(email) DO NOTHING",
+                    (gid, email, generate_password_hash(pw), role,
+                     now().strftime("%Y-%m-%d %H:%M:%S")))
+                if cur.rowcount:
+                    audit("user_create", f"{email} ({role})")
+                    flash("Usuario creado.", "ok")
+                    return redirect(url_for("staff"))
+                flash("No se pudo crear el usuario con esos datos.", "error")
         rows = many("SELECT id,email,role FROM users WHERE gym_id=? ORDER BY email", (gid,))
         return render_template("staff.html", rows=rows)
 

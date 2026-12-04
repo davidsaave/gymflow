@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn "app:create_app()" --bind 0.0.0.0:$PORT --workers 2
+    startCommand: python -m flask --app app:create_app db-upgrade --allow-remote && gunicorn "app:create_app()" --bind 0.0.0.0:$PORT --workers 2
     healthCheckPath: /health
     envVars:
       - key: SECRET_KEY
