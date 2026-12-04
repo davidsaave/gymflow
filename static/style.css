@@ -657,3 +657,17 @@ button:disabled { opacity: 0.55; cursor: not-allowed; box-shadow: none; }
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+
+.chatbot-gym {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.65rem 1rem;
+}
+
+.chatbot-gym label {
+  margin: 0;
+}
+
+.chatbot-gym .chatbot-refresh {
+  justify-self: start;
+}

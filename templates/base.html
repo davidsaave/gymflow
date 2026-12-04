@@ -64,8 +64,15 @@
       </div>
       <button class="chatbot-close" type="button" aria-label="Cerrar chat">×</button>
     </div>
+    <div class="chatbot-gym">
+      <label for="chatbot-gym">Gimnasio</label>
+      <select id="chatbot-gym" disabled>
+        <option value="">Ayuda general</option>
+      </select>
+      <button type="button" class="link chatbot-refresh">Actualizar gimnasios</button>
+    </div>
     <div class="chatbot-messages" role="log" aria-live="polite" aria-relevant="additions">
-      <p class="chatbot-message bot">¡Hola! Elige una de estas preguntas para recibir información:</p>
+      <p class="chatbot-message bot">Elige un gimnasio y una pregunta para consultar sus planes.</p>
       <div class="chatbot-suggestions" aria-label="Preguntas predeterminadas"></div>
       <p class="chatbot-message bot chatbot-loading">Cargando preguntas...</p>
     </div>

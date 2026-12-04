@@ -550,9 +550,21 @@ def create_app(config=None):
             gym_id = g.user["gym_id"]
         elif gym_id is not None and one("SELECT 1 FROM gyms WHERE id=?", (gym_id,)) is None:
             abort(404)
+        directory = request.args.get("directory") == "1"
+        gyms = many("SELECT id,name FROM gyms ORDER BY name,id") if directory else []
+        if gym_id is None and gyms:
+            gym_id = gyms[0]["id"]
         faqs = public_chatbot_faqs(gym_id)
         version = hashlib.sha256(json.dumps(faqs, ensure_ascii=False).encode("utf-8")).hexdigest()
-        return jsonify(faqs=faqs, version=version)
+        payload = dict(faqs=faqs, version=version)
+        if directory:
+            payload["gyms"] = [
+                dict(id=gym["id"], name=gym["name"],
+                     faq_url=url_for("chatbot_faq_api", gym_id=gym["id"]))
+                for gym in gyms
+            ]
+            payload["gym_id"] = gym_id
+        return jsonify(payload)
 
     @app.get("/chatbot/faqs")
     @admin_required
