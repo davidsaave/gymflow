@@ -28,8 +28,19 @@ BEGIN
     ] LOOP
         IF to_regclass(format('public.%I', table_name)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC', table_name);
-            sequence_name := pg_get_serial_sequence(
-                format('public.%I', table_name), 'id');
+            IF EXISTS (
+                SELECT 1
+                FROM pg_attribute
+                WHERE attrelid = to_regclass(format('public.%I', table_name))
+                    AND attname = 'id'
+                    AND attnum > 0
+                    AND NOT attisdropped
+            ) THEN
+                sequence_name := pg_get_serial_sequence(
+                    format('public.%I', table_name), 'id');
+            ELSE
+                sequence_name := NULL;
+            END IF;
             IF sequence_name IS NOT NULL THEN
                 EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM PUBLIC', sequence_name);
             END IF;
