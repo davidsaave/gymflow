@@ -1,0 +1,4 @@
+ALTER TABLE gymflow.plans
+    ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    ADD COLUMN benefits TEXT NOT NULL DEFAULT '',
+    ADD COLUMN services TEXT NOT NULL DEFAULT '';

@@ -1,20 +1,15 @@
 (() => {
   const widget = document.querySelector(".chatbot");
-  const panel = document.querySelector("#chatbot-panel");
-  const toggle = document.querySelector(".chatbot-toggle");
-  const close = document.querySelector(".chatbot-close");
-  const messages = document.querySelector(".chatbot-messages");
-  const suggestions = document.querySelector(".chatbot-suggestions");
-  const loading = document.querySelector(".chatbot-loading");
+  if (!widget) return;
 
-  if (!widget || !panel || !toggle || !close || !messages || !suggestions || !loading) return;
-
-  const faqUrl = widget.dataset.faqUrl;
-  let faqs = [];
-  let version = "";
-  let refreshTimer = null;
-  let refreshInProgress = false;
-  let refreshErrorShown = false;
+  const panel = widget.querySelector("#chatbot-panel");
+  const toggle = widget.querySelector(".chatbot-toggle");
+  const close = widget.querySelector(".chatbot-close");
+  const messages = widget.querySelector(".chatbot-messages");
+  const suggestions = widget.querySelector(".chatbot-suggestions");
+  const loading = widget.querySelector(".chatbot-loading");
+  let pending = false;
+  let version;
 
   const addMessage = (text, sender) => {
     const message = document.createElement("p");
@@ -24,65 +19,47 @@
     messages.scrollTop = messages.scrollHeight;
   };
 
-  const renderQuestions = () => {
-    suggestions.replaceChildren();
-    faqs.forEach((faq) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "chatbot-suggestion";
-      button.dataset.faqId = faq.id;
-      button.textContent = faq.question;
-      suggestions.append(button);
-    });
-    loading.hidden = true;
-  };
-
-  const refreshFaqs = async () => {
-    if (refreshInProgress) return;
-    refreshInProgress = true;
+  const refreshFaqs = async (questionId) => {
+    if (pending) return;
+    pending = true;
+    suggestions.setAttribute("aria-busy", "true");
     try {
-      const response = await fetch(faqUrl, { cache: "no-store" });
-      if (!response.ok) throw new Error(`FAQ request failed with status ${response.status}`);
+      const response = await fetch(widget.dataset.faqUrl, { cache: "no-store" });
+      if (response.status === 429) {
+        addMessage("Espera un momento antes de volver a consultar.", "bot");
+        return;
+      }
+      if (!response.ok) throw new Error();
       const data = await response.json();
-      const validFaqs = Array.isArray(data.faqs)
-        && data.faqs.every((item) =>
-          typeof item.id === "string"
-          && typeof item.question === "string"
-          && typeof item.answer === "string"
-        );
-      if (!validFaqs || typeof data.version !== "string") {
-        throw new Error("FAQ response has an invalid format");
-      }
-
       if (data.version !== version) {
-        faqs = data.faqs;
+        const buttons = data.faqs.map((faq) => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "chatbot-suggestion";
+          button.dataset.faqId = faq.id;
+          button.textContent = faq.question;
+          return button;
+        });
+        suggestions.replaceChildren(...buttons);
         version = data.version;
-        renderQuestions();
       }
-      refreshErrorShown = false;
-    } catch (error) {
-      console.error("No se pudieron actualizar las preguntas del chatbot.", error);
-      if (!refreshErrorShown) {
-        addMessage("No se pudieron cargar las preguntas. Intenta abrir el chat nuevamente más tarde.", "bot");
-        refreshErrorShown = true;
+      if (questionId) {
+        const faq = data.faqs.find((item) => item.id === questionId);
+        addMessage(faq?.answer ?? "La pregunta cambió. Elige una de las preguntas disponibles.", "bot");
       }
+    } catch {
+      addMessage("No se pudo consultar la información. Intenta nuevamente.", "bot");
     } finally {
-      refreshInProgress = false;
+      pending = false;
+      loading.hidden = true;
+      suggestions.removeAttribute("aria-busy");
     }
   };
 
   const setOpen = (isOpen) => {
     panel.hidden = !isOpen;
     toggle.setAttribute("aria-expanded", String(isOpen));
-    if (isOpen) {
-      refreshFaqs();
-      if (refreshTimer === null) {
-        refreshTimer = window.setInterval(refreshFaqs, 3000);
-      }
-    } else if (refreshTimer !== null) {
-      window.clearInterval(refreshTimer);
-      refreshTimer = null;
-    }
+    if (isOpen) refreshFaqs();
   };
 
   toggle.addEventListener("click", () => setOpen(panel.hidden));
@@ -90,10 +67,8 @@
 
   suggestions.addEventListener("click", (event) => {
     const button = event.target.closest(".chatbot-suggestion");
-    if (!button) return;
-    const faq = faqs.find((item) => item.id === button.dataset.faqId);
-    if (!faq) return;
-    addMessage(faq.question, "user");
-    addMessage(faq.answer, "bot");
+    if (!button || pending) return;
+    addMessage(button.textContent, "user");
+    refreshFaqs(button.dataset.faqId);
   });
 })();

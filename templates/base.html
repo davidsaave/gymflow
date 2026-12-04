@@ -55,7 +55,7 @@
 </main>
 <footer>GymFlow · prototipo académico de Ingeniería de Software · SaaS multi-tenant</footer>
 <section class="chatbot" aria-label="Asistente de ayuda"
-         data-faq-url="{{ url_for('chatbot_faq_api', gym_id=request.view_args['gym_id']) if request.endpoint == 'public_gym' else url_for('chatbot_faq_api') }}">
+         data-faq-url="{{ url_for('chatbot_faq_api', gym_id=gym.id) if request.endpoint in ('public_gym', 'index') and gym else url_for('chatbot_faq_api') }}">
   <div class="chatbot-panel" id="chatbot-panel" hidden>
     <div class="chatbot-heading">
       <div>

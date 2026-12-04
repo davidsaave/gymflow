@@ -642,3 +642,18 @@ button:disabled { opacity: 0.55; cursor: not-allowed; box-shadow: none; }
   .user-area { width: 100%; justify-content: center; }
   .chatbot { right: 14px; bottom: 14px; }
 }
+
+.public-plan-card dt {
+  font-weight: 700;
+}
+
+.public-plan-card dd {
+  margin: 0 0 0.75rem;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.chatbot-message.bot {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}

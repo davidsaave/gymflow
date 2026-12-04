@@ -27,22 +27,12 @@
 </section>
 {% endif %}
 
-<section class="grid2">
-  <div class="card">
-    <h2>Planes</h2>
-    {% if plans %}
-    <div class="public-detail-list">
-      {% for plan in plans %}
-      <div class="public-detail-item">
-        <div><h3>{{ plan.name }}</h3><span class="muted">{{ plan.duration_days }} dias</span></div>
-        <strong>${{ '{:,}'.format(plan.price).replace(',', '.') }} CLP</strong>
-      </div>
-      {% endfor %}
-    </div>
-    {% else %}
-    <p class="muted">Este gimnasio aun no publica planes.</p>
-    {% endif %}
-  </div>
+<section id="plans" class="public-section">
+  <h2>Planes y membresías</h2>
+  {% include "public_plans.html" %}
+</section>
+
+<section class="public-section">
   <div class="card">
     <h2>Proximas clases</h2>
     {% if classes %}

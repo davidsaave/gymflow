@@ -1,0 +1,20 @@
+{% if plans %}
+<div class="grid3">
+  {% for plan in plans %}
+  <article class="card public-gym-card public-plan-card">
+    <h3>{{ plan.name }}</h3>
+    <strong>${{ '{:,}'.format(plan.price).replace(',', '.') }} CLP</strong>
+    <p class="muted">{{ plan.duration_days }} días</p>
+    <dl>
+      <dt>Beneficios</dt>
+      <dd>{{ plan.benefits or "Información por publicar" }}</dd>
+      <dt>Servicios incluidos</dt>
+      <dd>{{ plan.services or "Información por publicar" }}</dd>
+    </dl>
+    <a class="btn" href="{{ url_for('register', role='member', gym_id=gym.id, plan_id=plan.id) }}">Elegir plan</a>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<p class="muted">Este gimnasio aún no tiene planes disponibles.</p>
+{% endif %}

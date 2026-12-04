@@ -10,7 +10,9 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from contextlib import closing
+from threading import Lock
 
 import click
 from datetime import datetime, timedelta
@@ -58,7 +60,9 @@ CREATE TABLE IF NOT EXISTS plans(
   id INTEGER PRIMARY KEY,
   gym_id INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
   name TEXT NOT NULL, price INTEGER NOT NULL CHECK(price >= 0),
-  duration_days INTEGER NOT NULL CHECK(duration_days > 0));
+  duration_days INTEGER NOT NULL CHECK(duration_days > 0),
+  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+  benefits TEXT NOT NULL DEFAULT '', services TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS members(
   id INTEGER PRIMARY KEY,
   gym_id INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
@@ -165,22 +169,51 @@ def write_chatbot_faqs(gym_id, faqs):
         (gym_id, json.dumps(faqs, ensure_ascii=False)))
 
 
+def public_plans(gym_id):
+    return many("SELECT id,name,price,duration_days,benefits,services FROM plans "
+                "WHERE gym_id=? AND active=1 ORDER BY duration_days,id", (gym_id,))
+
+
+def describe_plan(plan):
+    price = f'{plan["price"]:,}'.replace(",", ".")
+    return f'{plan["name"]}: ${price} CLP ({plan["duration_days"]} días)'
+
+
 def public_chatbot_faqs(gym_id):
     faqs = read_chatbot_faqs(gym_id)
-    plans_faq = next((item for item in faqs if item["id"] == "plans"), None)
-    if plans_faq is not None:
-        plans = many("SELECT name,price,duration_days FROM plans WHERE gym_id=? "
-                     "ORDER BY duration_days,id LIMIT 21", (gym_id,))
-        details = "; ".join(
-            f'{plan["name"]}: ${plan["price"]:,}'.replace(",", ".")
-            + f' CLP ({plan["duration_days"]} días)' for plan in plans[:20])
-        if details:
-            plans_faq["answer"] += f" Planes disponibles: {details}."
-            if len(plans) > 20:
-                plans_faq["answer"] += " Consulta el listado completo en el perfil público."
+    if gym_id is None:
+        return faqs
+    plans = public_plans(gym_id)
+    gym = one("SELECT opening_hours FROM gyms WHERE id=?", (gym_id,))
+    catalog = "\n".join(describe_plan(plan) for plan in plans)
+    unavailable = "Actualmente no hay planes disponibles."
+    details = "\n".join(
+        f'{describe_plan(plan)}. Beneficios: {plan["benefits"] or "Sin publicar"}. '
+        f'Servicios: {plan["services"] or "Sin publicar"}.'
+        for plan in plans)
+    recommendations = (
+        f'Menor precio: {describe_plan(min(plans, key=lambda plan: plan["price"]))}.\n'
+        f'Menor duración: {describe_plan(plans[0])}.\n'
+        f'Mayor duración: {describe_plan(plans[-1])}.'
+        if plans else unavailable
+    )
+    answers = {
+        "plans": ("¿Qué planes ofrecen y cuánto cuestan?", catalog or unavailable),
+        "hours": ("¿Cuál es el horario de atención?",
+                  gym["opening_hours"] or "El gimnasio aún no publica su horario de atención."),
+        "plan-details": ("¿Qué beneficios y servicios incluye cada plan?", details or unavailable),
+        "plan-recommendations": ("¿Qué plan me conviene por precio o duración?", recommendations),
+    }
+    updated = []
+    for faq in faqs:
+        if faq["id"] in answers:
+            question, answer = answers.pop(faq["id"])
+            updated.append(dict(id=faq["id"], question=question, answer=answer))
         else:
-            plans_faq["answer"] += " Actualmente no hay planes publicados."
-    return faqs
+            updated.append(faq)
+    updated.extend(dict(id=key, question=question, answer=answer)
+                   for key, (question, answer) in answers.items())
+    return updated
 
 
 def password_error(pw):
@@ -339,6 +372,14 @@ def create_app(config=None):
                 for name in ("description", "address", "phone", "contact_email", "opening_hours"):
                     if name not in gym_columns:
                         con.execute(f"ALTER TABLE gyms ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+                plan_columns = {row[1] for row in con.execute("PRAGMA table_info(plans)")}
+                for name, definition in (
+                    ("active", "INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))"),
+                    ("benefits", "TEXT NOT NULL DEFAULT ''"),
+                    ("services", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if name not in plan_columns:
+                        con.execute(f"ALTER TABLE plans ADD COLUMN {name} {definition}")
                 user_schema = con.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()[0]
                 user_columns = {row[1] for row in con.execute("PRAGMA table_info(users)")}
@@ -418,7 +459,7 @@ def create_app(config=None):
         resp.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=()"
         if app.config["SESSION_COOKIE_SECURE"]:
             resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        if g.get("user") is not None:
+        if g.get("user") is not None or request.endpoint in {"index", "public_gym", "register", "chatbot_faq_api"}:
             resp.headers["Cache-Control"] = "no-store"
         return resp
 
@@ -435,19 +476,14 @@ def create_app(config=None):
     def index():
         if g.user:
             return redirect(url_for("member_portal" if g.user["role"] == "member" else "dashboard"))
-        gyms = []
-        for gym in many(
-                "SELECT id,name,description,address FROM gyms ORDER BY name LIMIT 50"):
-            gyms.append({
-                "id": gym["id"],
-                "name": gym["name"],
-                "description": gym["description"],
-                "address": gym["address"],
-                "plans": many(
-                    "SELECT name,price,duration_days FROM plans WHERE gym_id=? ORDER BY duration_days",
-                    (gym["id"],)),
-            })
-        return render_template("guest_home.html", gyms=gyms)
+        gyms = many("SELECT id,name,description,address FROM gyms ORDER BY name,id")
+        selected_id = request.args.get("gym_id", type=int)
+        gym = next((gym for gym in gyms if gym["id"] == selected_id), None)
+        if selected_id is not None and gym is None:
+            abort(404)
+        gym = gym or (gyms[0] if gyms else None)
+        return render_template("guest_home.html", gyms=gyms, gym=gym,
+                               plans=public_plans(gym["id"]) if gym else [])
 
     @app.get("/gyms/<int:gym_id>")
     def public_gym(gym_id):
@@ -455,8 +491,7 @@ def create_app(config=None):
                   "FROM gyms WHERE id=?", (gym_id,))
         if gym is None:
             abort(404)
-        plans = many("SELECT name,price,duration_days FROM plans WHERE gym_id=? ORDER BY duration_days",
-                     (gym_id,))
+        plans = public_plans(gym_id)
         classes = many(
             "SELECT name,trainer,starts_at,capacity FROM classes "
             "WHERE gym_id=? AND starts_at>=? ORDER BY starts_at LIMIT 20",
@@ -492,18 +527,32 @@ def create_app(config=None):
             write_chatbot_faqs(gym_id, faqs)
         click.echo(f"Se importaron {len(faqs)} preguntas para el gimnasio {gym_id}.")
 
+    chat_requests = OrderedDict()
+    chat_requests_lock = Lock()
+
     @app.get("/api/chatbot/faqs", defaults={"gym_id": None})
     @app.get("/gyms/<int:gym_id>/api/chatbot/faqs")
     def chatbot_faq_api(gym_id):
+        if not g.user:
+            address = request.remote_addr
+            with chat_requests_lock:
+                timestamp = time.monotonic()
+                while chat_requests and next(iter(chat_requests.values()))[0] <= timestamp - 60:
+                    chat_requests.popitem(last=False)
+                started, count = chat_requests.get(address, (timestamp, 0))
+                if count >= 30:
+                    return jsonify(error="Espera un momento antes de volver a consultar."), 429, {
+                        "Retry-After": str(max(1, 60 - int(timestamp - started)))}
+                chat_requests[address] = (started, count + 1)
+                if len(chat_requests) > 4096:
+                    chat_requests.popitem(last=False)
         if gym_id is None and g.user:
             gym_id = g.user["gym_id"]
         elif gym_id is not None and one("SELECT 1 FROM gyms WHERE id=?", (gym_id,)) is None:
             abort(404)
         faqs = public_chatbot_faqs(gym_id)
         version = hashlib.sha256(json.dumps(faqs, ensure_ascii=False).encode("utf-8")).hexdigest()
-        response = jsonify(faqs=faqs, version=version)
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        return jsonify(faqs=faqs, version=version)
 
     @app.get("/chatbot/faqs")
     @admin_required
@@ -592,7 +641,8 @@ def create_app(config=None):
             account_type = "owner"
         gyms = many(
             "SELECT g.id,g.name,p.id AS plan_id,p.name AS plan_name,p.price,p.duration_days "
-            "FROM gyms g JOIN plans p ON p.gym_id=g.id ORDER BY g.name,p.duration_days")
+            "FROM gyms g JOIN plans p ON p.gym_id=g.id WHERE p.active=1 "
+            "ORDER BY g.name,p.duration_days,p.id")
         if request.method == "POST":
             gym = clean(request.form.get("gym_name"), 80)
             email = clean(request.form.get("email"), 120).lower()
@@ -613,7 +663,7 @@ def create_app(config=None):
             if not error and account_type == "member":
                 selected_plan = one(
                     "SELECT p.id,p.gym_id,p.duration_days,g.name AS gym_name "
-                    "FROM plans p JOIN gyms g ON g.id=p.gym_id WHERE p.id=?",
+                    "FROM plans p JOIN gyms g ON g.id=p.gym_id WHERE p.id=? AND p.active=1",
                     (request.form.get("plan_id", type=int),))
                 if len(member_name) < 2:
                     error = "Ingresa tu nombre."
@@ -655,8 +705,15 @@ def create_app(config=None):
                     else:
                         gym_id = selected_plan["gym_id"]
                         db().set_context(gym_id=gym_id, login_email=email)
+                        db().lock_row("plans", selected_plan["id"], gym_id)
+                        available_plan = one(
+                            "SELECT duration_days FROM plans WHERE id=? AND gym_id=? AND active=1",
+                            (selected_plan["id"], gym_id))
+                        if available_plan is None:
+                            flash("El plan ya no está disponible. Elige otro.", "error")
+                            return redirect(url_for("register", role="member", gym_id=gym_id))
                         start = today()
-                        end = start + timedelta(days=selected_plan["duration_days"])
+                        end = start + timedelta(days=available_plan["duration_days"])
                         member_id = insert_id(
                             "INSERT INTO members(gym_id,name,email,plan_id,start_date,end_date,consent_at,created_at) "
                             "VALUES(?,?,?,?,?,?,?,?)",
@@ -671,17 +728,19 @@ def create_app(config=None):
                 flash("No se pudo crear la cuenta con esos datos.", "error")
                 return render_template(
                     "register.html", gym_name=gym, email=email, account_type=account_type,
-                    gyms=gyms, selected_gym_id=None, selected_plan_id=None,
+                    gyms=gyms, selected_gym_id=None,
+                    selected_plan_id=request.form.get("plan_id", type=int),
                     member_name=member_name), 400
             login_user({"id": uid, "password_hash": password_hash})
             flash("¡Inscripción completada! Ya puedes consultar los datos de tu membresía.", "ok")
             return redirect(url_for("member_portal" if account_type == "member" else "dashboard"))
         selected_gym_id = request.args.get("gym_id", type=int)
-        selected_plan_id = None
-        if selected_gym_id:
-            selected_plan = one("SELECT id FROM plans WHERE gym_id=? ORDER BY duration_days LIMIT 1",
-                                (selected_gym_id,))
-            selected_plan_id = selected_plan["id"] if selected_plan else None
+        requested_plan_id = request.args.get("plan_id", type=int)
+        selected_plan_id = next(
+            (plan["plan_id"] for plan in gyms if plan["id"] == selected_gym_id
+             and (requested_plan_id is None or plan["plan_id"] == requested_plan_id)), None)
+        if requested_plan_id is not None and selected_plan_id is None:
+            flash("El plan ya no está disponible. Elige otro.", "error")
         return render_template("register.html", gym_name="", email="", account_type=account_type,
                                gyms=gyms, selected_gym_id=selected_gym_id,
                                selected_plan_id=selected_plan_id, member_name="")
@@ -803,11 +862,11 @@ def create_app(config=None):
     @login_required
     def members():
         gid = g.user["gym_id"]
-        plans = many("SELECT * FROM plans WHERE gym_id=? ORDER BY duration_days", (gid,))
+        plans = many("SELECT * FROM plans WHERE gym_id=? AND active=1 ORDER BY duration_days", (gid,))
         if request.method == "POST":
             data, error = read_member_form()
             plan = get_plan(request.form.get("plan_id", type=int))
-            if not error and plan is None:
+            if not error and (plan is None or not plan["active"]):
                 error = "Selecciona un plan válido."
             if not error and not request.form.get("consent"):
                 error = "Debes confirmar el consentimiento del socio para tratar sus datos."
@@ -856,7 +915,7 @@ def create_app(config=None):
                 audit("member_update", f"socio #{m['id']}")
                 flash("Datos actualizados.", "ok")
                 return redirect(url_for("member_detail", member_id=m["id"]))
-        plans = many("SELECT * FROM plans WHERE gym_id=? ORDER BY duration_days", (g.user["gym_id"],))
+        plans = many("SELECT * FROM plans WHERE gym_id=? AND active=1 ORDER BY duration_days", (g.user["gym_id"],))
         plan = one("SELECT name FROM plans WHERE id=?", (m["plan_id"],))
         visits = many("SELECT day FROM checkins WHERE member_id=? AND gym_id=? ORDER BY day DESC LIMIT 10",
                       (m["id"], g.user["gym_id"]))
@@ -869,7 +928,7 @@ def create_app(config=None):
             db().lock_row("members", member_id, g.user["gym_id"])
             m = get_member(member_id)
             plan = get_plan(request.form.get("plan_id", type=int))
-            if plan is None:
+            if plan is None or not plan["active"]:
                 flash("Selecciona un plan válido.", "error")
             else:
                 base = max(today(), datetime.strptime(m["end_date"], "%Y-%m-%d").date())
@@ -891,23 +950,41 @@ def create_app(config=None):
 
     # ----------------------------------------------------------------- planes
     @app.route("/plans", methods=["GET", "POST"])
+    @app.post("/plans/<int:plan_id>/edit", endpoint="plan_edit")
     @admin_required
-    def plans():
+    def plans(plan_id=None):
         gid = g.user["gym_id"]
+        if plan_id is not None and get_plan(plan_id) is None:
+            abort(404)
         if request.method == "POST":
             name = clean(request.form.get("name"), 40)
             price = request.form.get("price", type=int)
             days = request.form.get("duration_days", type=int)
-            if len(name) < 2 or price is None or not 0 <= price <= 10_000_000 \
-                    or days is None or not 1 <= days <= 3650:
-                flash("Revisa el nombre, el precio y la duración del plan.", "error")
+            benefits = (request.form.get("benefits") or "").strip()
+            services = (request.form.get("services") or "").strip()
+            active = int(request.form.get("active", "1") == "1")
+            if (len(name) < 2 or price is None or not 0 <= price <= 10_000_000
+                    or days is None or not 1 <= days <= 3650
+                    or max(len(benefits), len(services)) > 600):
+                flash("Revisa el nombre, el precio, la duración y los detalles del plan.", "error")
             else:
-                run("INSERT INTO plans(gym_id,name,price,duration_days) VALUES(?,?,?,?)",
-                    (gid, name, price, days))
-                audit("plan_create", name)
-                flash("Plan creado.", "ok")
+                values = (name, price, days, benefits, services, active)
+                with atomic():
+                    if plan_id is None:
+                        db().execute(
+                            "INSERT INTO plans(name,price,duration_days,benefits,services,active,gym_id) "
+                            "VALUES(?,?,?,?,?,?,?)", (*values, gid))
+                        audit("plan_create", name, commit=False)
+                    else:
+                        updated = db().execute(
+                            "UPDATE plans SET name=?,price=?,duration_days=?,benefits=?,services=?,active=? "
+                            "WHERE gym_id=? AND id=?", (*values, gid, plan_id))
+                        if not updated.rowcount:
+                            abort(404)
+                        audit("plan_update", f"plan #{plan_id}", commit=False)
+                flash("Plan guardado.", "ok")
                 return redirect(url_for("plans"))
-        rows = many("SELECT * FROM plans WHERE gym_id=? ORDER BY duration_days", (gid,))
+        rows = many("SELECT * FROM plans WHERE gym_id=? ORDER BY duration_days,id", (gid,))
         return render_template("plans.html", rows=rows)
 
     @app.post("/plans/<int:plan_id>/delete")

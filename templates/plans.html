@@ -1,24 +1,44 @@
 {% extends "base.html" %}
 {% block title %}Planes{% endblock %}
+{% macro fields(plan) %}
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Nombre<input name="name" required maxlength="40" value="{{ plan.name if plan else '' }}"></label>
+  <label>Precio (CLP)<input type="number" name="price" required min="0" max="10000000" value="{{ plan.price if plan else '' }}"></label>
+  <label>Duración (días)<input type="number" name="duration_days" required min="1" max="3650" value="{{ plan.duration_days if plan else '' }}"></label>
+  <label>Beneficios<textarea name="benefits" maxlength="600" rows="2">{{ plan.benefits if plan else '' }}</textarea></label>
+  <label>Servicios incluidos<textarea name="services" maxlength="600" rows="2">{{ plan.services if plan else '' }}</textarea></label>
+  <label>Disponibilidad
+    <select name="active">
+      <option value="1"{% if not plan or plan.active %} selected{% endif %}>Disponible para contratación</option>
+      <option value="0"{% if plan and not plan.active %} selected{% endif %}>Inactivo</option>
+    </select>
+  </label>
+{% endmacro %}
 {% block content %}
 <h1>Planes</h1>
-<div class="flash info" role="status">
-  Al crear o eliminar un plan, la respuesta de planes del chatbot se actualiza en el catálogo
-  público compartido por todos los gimnasios.
-</div>
 <section class="grid2">
-<form method="post" class="card">
-  <h3>Nuevo plan</h3>
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-  <label>Nombre<input name="name" required maxlength="40"></label>
-  <label>Precio (CLP)<input type="number" name="price" required min="0" max="10000000"></label>
-  <label>Duración (días)<input type="number" name="duration_days" required min="1" max="3650"></label>
-  <button class="btn" type="submit">Crear plan</button>
-</form>
-<div class="card"><h3>Planes del gimnasio</h3>
-<table><thead><tr><th>Plan</th><th>Precio</th><th>Días</th><th></th></tr></thead><tbody>
-{% for p in rows %}<tr><td>{{ p.name }}</td><td>${{ '{:,}'.format(p.price).replace(',', '.') }}</td><td>{{ p.duration_days }}</td>
-<td><form method="post" action="{{ url_for('plan_delete', plan_id=p.id) }}" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="link" type="submit">Eliminar</button></form></td></tr>{% endfor %}
-</tbody></table></div>
+  <form method="post" action="{{ url_for('plans') }}" class="card">
+    <h2>Nuevo plan</h2>
+    {{ fields(none) }}
+    <button class="btn" type="submit">Crear plan</button>
+  </form>
+  <div class="card">
+    <h2>Planes del gimnasio</h2>
+    {% for p in rows %}
+    <details>
+      <summary>{{ p.name }} · ${{ '{:,}'.format(p.price).replace(',', '.') }} CLP · {{ p.duration_days }} días{% if not p.active %} · Inactivo{% endif %}</summary>
+      <form method="post" action="{{ url_for('plan_edit', plan_id=p.id) }}">
+        {{ fields(p) }}
+        <button class="btn" type="submit">Guardar cambios</button>
+      </form>
+      <form method="post" action="{{ url_for('plan_delete', plan_id=p.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="link" type="submit">Eliminar</button>
+      </form>
+    </details>
+    {% else %}
+    <p class="muted">Aún no hay planes.</p>
+    {% endfor %}
+  </div>
 </section>
 {% endblock %}

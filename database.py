@@ -12,7 +12,7 @@ except ImportError:
     dict_row = None
 
 
-_LOCKABLE_TABLES = frozenset({"classes", "gyms", "members", "users"})
+_LOCKABLE_TABLES = frozenset({"classes", "gyms", "members", "plans", "users"})
 
 
 def postgres_placeholders(statement):

@@ -59,6 +59,31 @@ class Funcionalidad(Base):
         self.assertEqual(set(payload["faqs"][0]), {"id", "question", "answer"})
         self.assertEqual(response.headers["Cache-Control"], "no-store")
 
+    def test_chatbot_publico_limita_solicitudes_por_ip(self):
+        guest = self.app.test_client()
+        for _ in range(30):
+            self.assertEqual(guest.get("/api/chatbot/faqs").status_code, 200)
+        limited = guest.get("/api/chatbot/faqs")
+        self.assertEqual(limited.status_code, 429)
+        self.assertGreater(int(limited.headers["Retry-After"]), 0)
+        self.assertEqual(guest.get("/api/chatbot/faqs",
+                                   environ_overrides={"REMOTE_ADDR": "192.0.2.2"}).status_code, 200)
+
+    def test_selector_publico_aisla_gimnasios_y_edicion(self):
+        first = self.register()
+        second = self.register("Gym Dos", "admin@dos.cl")
+        data = {"name": "Plan de Uno", "price": 10000, "duration_days": 12}
+        self.assertEqual(self.post(first, "/plans/1/edit", data, page="/plans").status_code, 302)
+        self.assertEqual(self.post(second, "/plans/1/edit", data, page="/plans").status_code, 404)
+        guest = self.app.test_client()
+        self.assertIn("Plan de Uno", guest.get("/?gym_id=1").text)
+        other = guest.get("/?gym_id=2").text
+        self.assertNotIn("Plan de Uno", other)
+        self.assertIn('/gyms/2/api/chatbot/faqs', other)
+        self.assertNotIn("Plan de Uno", guest.get("/gyms/2/api/chatbot/faqs").text)
+        self.assertEqual(self.post(guest, "/plans/1/edit", data).status_code, 302)
+        self.assertEqual(guest.post("/plans/1/edit", data=data).status_code, 400)
+
     def test_cambios_de_planes_actualizan_api_del_chatbot(self):
         client = self.register()
         response = self.post(client, "/plans", {
